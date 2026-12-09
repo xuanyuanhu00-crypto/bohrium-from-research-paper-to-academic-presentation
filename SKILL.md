@@ -1,0 +1,21 @@
+---
+name: research-paper-to-academic-presentation
+description: Convert a paper and the supplied PowerPoint template or starting deck into an editable academic talk with an audience-appropriate narrative, slide-level scientific evidence, speaker notes, and verified previews.
+---
+
+# From Research Paper to Academic Presentation
+
+Read `/input/case.json`, `task.md`, the actual paper, supplied template or starting presentation, visual assets, and the exact work order. Preserve `case_id`, all `output_contract` fields and types, and requested output paths. Work in `/app/work` and write final artifacts under `/app/output`. Record the target audience, exact slide count, time limit, language, required slide order, template role and required notes before selecting content. Use descriptive scientific summaries and handle safety-sensitive material at a non-operational level.
+
+## Build a talk that fits the evidence and the audience
+
+- Start with the question, what the paper actually contributes, the evidence needed to understand it, and the limits that affect interpretation. Read the full relevant paper. Inspect original tables and render the original figure pages when layout, captions or symbols matter. Record page index or printed page, section, figure panel, table row, comparison condition, units and uncertainty. Separate the authors' results, external evidence and schematic illustrations. Keep unanswered questions and association-versus-causation boundaries visible where they affect the result.
+- Budget time and pages for the stated audience. Plan one purpose and supported central claim per slide, with a small number of evidence-bearing objects. Provide only the methods detail needed to interpret the results. Use the paper's actual figure/table panels and preserve scales, conditions, uncertainty labels and source IDs. Recreate an editable native chart or table only from source values, using the requested native actions or office tooling. For a supplied source figure, retain its legibility and label it as a source figure. Do not redraw missing data from prose.
+- Write speaker notes as prompts for interpretation and transitions, with enough context to explain the displayed evidence and limits. Keep claims and figure/table references traceable via concise visible citations where required and exact locators in the notes and evidence ledger. Reserve a slide for the conclusion or limitations if the specified format calls for it. Do not add slides beyond the count.
+
+## Use the actual PowerPoint package
+
+- For a starter edit, copy and inspect it before changes. Preserve the original masters, layouts, theme, paper size, logos and unrelated editable content. Select the existing shape or placeholder to edit. For template-based creation, use the actual supplied slide layouts and their placeholders. Match the effective fonts and geometry. Use the editable mechanism requested by the case for charts and tables. Keep a targeted change record.
+- [The slide workbench](references/presentation.md) documents `scripts/deck.py`. `inspect` lists the actual PPTX layouts and placeholder indices. `build` clones the package, fills the chosen slide-level text slots, inserts permitted source PNGs, attaches speaker notes and records per-slide evidence, while retaining shared styles. Choose a different native operation when a supplied chart, table or complex edit needs specialized behavior. Retain the actual template or starter as the base.
+- Export and open the real PPTX, PDF and specified PNG previews. Reopen the editable deck, inspect slide count, notes and source citations, and render every slide. Compare any edited pages with the original. Check content fit, existing template chrome and exact figures and units, using rendered pixels at presentation size. Check how fonts render on the target system. Save a real render report with remaining issues, and distinguish potential overflow from measured clipping.
+- Write `/app/output/result.json` using the actual case contract. Provide editable deck, required notes, slide evidence map and real render artifacts. Record material gaps, disputed interpretations, template constraints and failed exports separately. Save an honest partial if needed and continue to improve within the runtime budget.
