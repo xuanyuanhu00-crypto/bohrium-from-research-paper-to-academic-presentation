@@ -7,6 +7,9 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
 
 
 def compact(text):
@@ -70,12 +73,52 @@ def unique(items, label):
     return items[0]
 
 
-def compile_fact(key, item, page, digest):
-    box = item['bbox']
+def crop_rectangle(box):
     if (not isinstance(box, list) or len(box) != 4
             or not all(type(n) in (int, float) and math.isfinite(n) and 0 <= n <= 1 for n in box)
             or box[0] >= box[2] or box[1] >= box[3]):
-        raise ValueError(f'{key}: bbox must be finite [left, top, right, bottom] fractions in the PDF crop box')
+        raise ValueError('bbox must be finite [left, top, right, bottom] fractions in the PDF crop box')
+    return box
+
+
+def render_crop(reader, digest, number, box, output, dpi):
+    from pypdf import PdfWriter
+    from pypdf.generic import RectangleObject
+
+    if not 1 <= number <= len(reader.pages):
+        raise ValueError('physical page outside source PDF')
+    original = reader.pages[number - 1]
+    if original.rotation % 360:
+        raise ValueError('rotated page requires a separately reviewed source crop')
+    original_box = original.cropbox
+    left, bottom, width, height = map(float, (original_box.left, original_box.bottom,
+                                               original_box.width, original_box.height))
+    x0, y0, x1, y1 = crop_rectangle(box)
+    area = [left + x0 * width, bottom + (1 - y1) * height,
+            left + x1 * width, bottom + (1 - y0) * height]
+    converter = shutil.which('pdftoppm')
+    if converter is None:
+        raise ValueError('pdftoppm is required to extract a visible source crop')
+    writer = PdfWriter()
+    page = writer.add_page(original)
+    page.cropbox = RectangleObject(area)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output.parent) as directory:
+        source = Path(directory) / 'crop.pdf'
+        preview = Path(directory) / 'figure'
+        writer.write(source)
+        result = subprocess.run([converter, '-png', '-singlefile', '-cropbox', '-r', str(dpi),
+                                 str(source), str(preview)], capture_output=True, timeout=90)
+        rendered = preview.with_suffix('.png')
+        if result.returncode or not rendered.is_file():
+            raise ValueError('source crop rendering failed: ' + result.stderr.decode('utf-8', errors='replace'))
+        rendered.replace(output)
+    return {'pdf_sha256': digest, 'physical_page': number, 'bbox': box, 'points': area,
+            'dpi': dpi, 'image': str(output), 'image_sha256': sha256(output.read_bytes()).hexdigest()}
+
+
+def compile_fact(key, item, page, digest):
+    box = crop_rectangle(item['bbox'])
     spans = [span for span in page['spans'] if within(box, span)]
     heading = compact(item['anchor'])
     expected = compact(item['expected'])
@@ -141,7 +184,19 @@ def compile_contract(path, asset_directory):
             raise ValueError(f'{key}: physical_page must be a one-based integer')
         if (source, number) not in pages:
             pages[source, number] = read_page(reader, number)
-        facts[key] = compile_fact(key, item, pages[source, number], digest)
+        fact = compile_fact(key, item, pages[source, number], digest)
+        if 'crop_manifest' in item:
+            manifest_path = (asset_directory / item['crop_manifest']).resolve()
+            manifest = json.loads(manifest_path.read_text(encoding='utf-8-sig'))
+            crop = crop_rectangle(manifest['bbox'])
+            field = fact['region']['field']
+            anchor = fact['region']['anchor']
+            if (manifest['pdf_sha256'] != digest or manifest['physical_page'] != number
+                    or manifest['image_sha256'] != fact['figure_sha256']
+                    or not within(crop, field) or not within(crop, anchor)):
+                raise ValueError(f'{key}: source crop must match the chosen PDF, page, image and evidence')
+            fact['source_crop'] = {'manifest': str(manifest_path), 'bbox': crop, 'dpi': manifest['dpi']}
+        facts[key] = fact
     return facts
 
 
@@ -149,11 +204,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('pdf', type=Path)
     parser.add_argument('--page', required=True, type=int)
+    parser.add_argument('--crop', nargs=4, metavar=('LEFT', 'TOP', 'RIGHT', 'BOTTOM'), type=float)
+    parser.add_argument('--png', type=Path)
+    parser.add_argument('--dpi', type=int, choices=range(72, 401), default=180, metavar='72..400')
     args = parser.parse_args()
+    if bool(args.crop) != bool(args.png):
+        parser.error('--crop and --png are used together')
+    if args.png and (args.png.suffix.lower() != '.png' or args.png.resolve() == args.pdf.resolve()):
+        parser.error('--png needs a distinct .png destination')
     try:
         reader, digest = read_pdf(args.pdf)
-        print(json.dumps({'pdf_sha256': digest, **read_page(reader, args.page)}, indent=2))
-    except (OSError, ValueError) as error:
+        if args.crop:
+            report = render_crop(reader, digest, args.page, args.crop, args.png, args.dpi)
+        else:
+            report = {'pdf_sha256': digest, **read_page(reader, args.page)}
+        print(json.dumps(report, indent=2))
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         parser.exit(2, f'paper_evidence: {error}\n')
 
 

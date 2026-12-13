@@ -24,3 +24,17 @@ Read `/input/case.json`, `task.md`, the actual paper, supplied template or start
 - [The slide workbench](references/presentation.md) documents `scripts/deck.py`. `inspect` lists the actual PPTX layouts and placeholder indices. `build` clones the package, fills the chosen slide-level text slots, inserts permitted source PNGs, attaches speaker notes and records per-slide evidence, while retaining shared styles. Choose a different native operation when a supplied chart, table or complex edit needs specialized behavior. Retain the actual template or starter as the base.
 - Export and open the real PPTX, PDF and specified PNG previews. Run `deck.py verify` on the final editable PPTX if it uses a region evidence contract, and inspect the actual spoken notes separately from the evidence citations. Read back the final PDF and preview after every material edit. Render every slide, compare edited pages with the original and inspect text fit, template chrome, figures and units at presentation size. Save the render report with measured clipping or any other remaining issues.
 - Write `/app/output/result.json` using the actual case contract. Provide editable deck, required notes, slide evidence map and real render artifacts. Record material gaps, disputed interpretations, template constraints and failed exports separately. Save an honest partial if needed and continue to improve within the runtime budget.
+
+For a source figure inside a PDF, run `python scripts/paper_evidence.py /input/paper.pdf --page 7 --crop 0.12 0.23 0.93 0.61 --png /app/work/fig7.png > /app/work/fig7-source.json` with the physical page and normalized left/top/right/bottom for the intended panel. Inspect the extracted crop for axes, scale bars, labels and relevant conditions. Use the reported image digest as `figure_sha256` and reference the JSON as `crop_manifest` in the corresponding evidence fact when the panel supports the displayed claim.
+
+## Render and finish
+
+For a deck at `/app/output/presentation.pptx`, run the bundled renderer:
+
+```bash
+python scripts/delivery.py render /app/output/presentation.pptx /app/output
+```
+
+The command uses LibreOffice, pypdf and pdftoppm. Pass `--count` for the exact requested count. If a version of the deck has been exported by the provided native renderer, pass that same version's PDF via `--native-pdf` and its actual version via `--renderer-version`. The export record identifies supplied versus regenerated files. An optional `--witnesses` JSON such as `{"2":["2.10 mV"]}` verifies exact critical visible text on those PDF pages. Inspect every real preview for figure legibility, logical reading order, clipping and alignment.
+
+Write the original root fields and types from the actual case into `result.json`. Check field presence and deliverable files with `python scripts/delivery.py check-result /input/case.json /app/output/result.json --artifact presentation.pptx --artifact presentation.pdf`. Add the requested artifact paths as needed. When a required export cannot be completed, keep the editable draft and record the actual partial status and reason.
