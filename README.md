@@ -1,10 +1,7 @@
 # From Research Paper to Academic Presentation
 
-This Agentic Science Playground Skill turns a research paper into a template-based academic talk. It retains editable slide slots, speaker notes and exact source references while preserving the supplied PowerPoint layouts and masters.
+Bind manuscript evidence to slides and speaker notes.
 
-- [Skill instructions](SKILL.md) describe the workflow from the work order to the final figure and audit.
-- [Presentation workbench](references/presentation.md) documents the plan format, editable package operations and render checks.
-- `scripts/deck.py` inspects master and layout structures, fills selected slots and records slide-level evidence.
-- [Submission summary](SUBMISSION.md) explains the task, method and local validation.
-
-This is the public entry for challenge `ppt-c7b80f0d`.
+- [Use the Skill](SKILL.md)
+- [Workbench](references/workbench.md)
+- [Previous scored version](https://github.com/xuanyuanhu00-crypto/bohrium-from-research-paper-to-academic-presentation/tree/b2a6d5b92c268224c3e1bf7be93cc07c8063339b)

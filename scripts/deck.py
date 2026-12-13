@@ -11,6 +11,7 @@ import posixpath as pp
 import re
 import struct
 from tempfile import TemporaryDirectory
+import unicodedata
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
 from lxml import etree as E
@@ -365,17 +366,55 @@ def add_png(package, slide_part, doc, asset, directory):
             'evidence': asset['evidence'], 'bounds_in': [round(v / EMU, 5) for v in (x, y, aw, ah)]}
 
 
+def normalized_text(value):
+    return ' '.join(unicodedata.normalize('NFKC', value).casefold().split())
+
+
+def check_pdf_page(key, source, path):
+    page = source['pdf_page']
+    if type(page) is not int or page < 1 or path.suffix.lower() != '.pdf' or not path.is_file():
+        raise ValueError(f'{key}: pdf_page requires a local PDF and a one-based physical page number')
+    try:
+        from pypdf import PdfReader
+        from pypdf.errors import PdfReadError
+    except ImportError as error:
+        raise ValueError(f'{key}: PDF page verification requires pypdf') from error
+    excerpt = source.get('pdf_excerpt')
+    try:
+        reader = PdfReader(path)
+        if reader.is_encrypted:
+            raise ValueError(f'{key}: cannot verify a page in an encrypted source PDF')
+        if page > len(reader.pages):
+            raise ValueError(f'{key}: PDF physical page {page} is outside the source PDF')
+        if excerpt is not None:
+            content = normalized_text(reader.pages[page - 1].extract_text() or '')
+            if not content:
+                raise ValueError(f'{key}: PDF physical page {page} has no extractable text; inspect the rendered page')
+            if normalized_text(excerpt) not in content:
+                raise ValueError(f'{key}: excerpt not found on PDF physical page {page}')
+    except PdfReadError as error:
+        raise ValueError(f'{key}: cannot read the source PDF: {error}') from error
+    source['pdf_page_check'] = {'physical_page': page, 'excerpt_verified': excerpt is not None}
+
+
 def source_index(spec, directory):
     data = spec['sources']
     for key, source in data.items():
         if not all(isinstance(source.get(field), str) and source[field].strip() for field in ('source', 'locator', 'statement')):
             raise ValueError(f'{key}: provide source, locator and evidence statement')
+        for field in ('pdf_excerpt', 'slide_qualifier'):
+            if field in source and (not isinstance(source[field], str) or not source[field].strip()):
+                raise ValueError(f'{key}: {field} must be nonempty text when specified')
+        if 'pdf_excerpt' in source and 'pdf_page' not in source:
+            raise ValueError(f'{key}: pdf_excerpt needs its physical pdf_page')
         path = directory / source['source']
         if path.is_file():
             verified = sha(path.read_bytes())
             if source.get('sha256', verified) != verified:
                 raise ValueError(f'{key}: source SHA-256 has changed')
             source['sha256'] = verified
+        if 'pdf_page' in source:
+            check_pdf_page(key, source, path)
     return data
 
 
@@ -384,6 +423,122 @@ def references(item, index, default=None):
     if not isinstance(refs, list) or not refs or any(key not in index for key in refs):
         raise ValueError('use a nonempty list of known evidence keys for every slide and figure')
     return refs
+
+
+def verify_slide_qualifiers(slide_id, doc, note_ids, index):
+    required = {key: index[key]['slide_qualifier'] for key in note_ids if 'slide_qualifier' in index[key]}
+    if not required:
+        return []
+    shapes = []
+    for shape in slide_tree(doc).iter(tag('p:sp')):
+        metadata = shape.find('p:nvSpPr/p:cNvPr', NS)
+        if metadata is None or metadata.get('hidden') in ('1', 'true'):
+            continue
+        paragraphs = shape.findall('p:txBody/a:p', NS)
+        content = ' '.join(''.join(p.itertext(tag('a:t'))) for p in paragraphs)
+        shapes.append((int(metadata.get('id')), normalized_text(content)))
+    checks = []
+    for key, phrase in required.items():
+        match = next((ident for ident, content in shapes if normalized_text(phrase) in content), None)
+        if match is None:
+            raise ValueError(f'{slide_id}: {key} requires editable slide qualifier {phrase!r}')
+        checks.append({'evidence': key, 'text': phrase, 'shape_id': match})
+    return checks
+
+
+def render_paragraphs(items, facts, channel, slide_id):
+    if isinstance(items, str):
+        return items.splitlines(), set()
+    if not isinstance(items, list) or not items:
+        raise ValueError(f'{slide_id}: expected a nonempty list of {channel} paragraphs')
+    result, used = [], set()
+    for item in items:
+        if isinstance(item, str):
+            result.append(item)
+            continue
+        if not isinstance(item, dict) or set(item) != {'fact'} or not isinstance(item['fact'], str):
+            raise ValueError(f'{slide_id}: {channel} paragraphs use text or a single fact key')
+        key = item['fact']
+        if key not in facts or key in used:
+            raise ValueError(f'{slide_id}: missing or repeated {channel} fact {key!r}')
+        result.append(facts[key][channel])
+        used.add(key)
+    return result, used
+
+
+def assemble_slide(plan, facts, directory):
+    slide_id = plan['id']
+    figure_list = plan.get('figures', [])
+    figures = {item['id']: item for item in figure_list}
+    if len(figures) != len(figure_list):
+        raise ValueError(f'{slide_id}: each figure must have a distinct object ID')
+    text_facts = set()
+    for operation in plan.get('text', []):
+        raw = operation['paragraphs']
+        operation['paragraphs'], keys = render_paragraphs(raw, facts, 'screen', slide_id)
+        if text_facts & keys:
+            raise ValueError(f'{slide_id}: repeat a fact in only one editable shape')
+        if keys:
+            operation['bound_facts'] = sorted(keys)
+            operation['evidence'] = list(dict.fromkeys([*operation.get('evidence', plan['evidence']), *sorted(keys)]))
+        text_facts.update(keys)
+    notes, spoken_facts = render_paragraphs(plan['notes'], facts, 'spoken', slide_id)
+    referenced = set(plan['evidence'])
+    for item in [*plan.get('text', []), *figure_list]:
+        referenced.update(item.get('evidence', []))
+    selected = referenced & facts.keys()
+    if selected != text_facts or selected != spoken_facts:
+        raise ValueError(f'{slide_id}: cite each region fact in both editable text and spoken notes using a fact reference')
+    for key in selected:
+        fact = facts[key]
+        asset = figures.get(fact['figure'])
+        if asset is None or key not in asset['evidence']:
+            raise ValueError(f'{slide_id}: fact {key!r} requires its named source picture')
+        if sha((directory / asset['source']).read_bytes()) != fact['figure_sha256']:
+            raise ValueError(f'{slide_id}: source picture for fact {key!r} has changed')
+    if any('\n' in line or '\r' in line for line in notes):
+        raise ValueError(f'{slide_id}: use one line per note paragraph')
+    plan['notes'] = '\n'.join(notes)
+    return sorted(selected)
+
+
+def text_paragraphs(shape):
+    return [''.join(p.itertext(tag('a:t'))) for p in shape.findall('p:txBody/a:p', NS)]
+
+
+def verify_bound_parts(package, slide_data):
+    for (_, _, part), row in zip(package.slides, slide_data, strict=True):
+        if 'region_facts' not in row:
+            continue
+        doc = package.read(part)
+        tree = slide_tree(doc)
+        for operation in row['revised_shapes']:
+            if 'bound_facts' not in operation:
+                continue
+            shape = selected_shape(doc, {'shape_id': operation['shape_id']})
+            info = shape.find('p:nvSpPr/p:cNvPr', NS)
+            if info.get('hidden') in ('1', 'true') or text_paragraphs(shape) != operation['expected_paragraphs']:
+                raise ValueError(f'{row["id"]}: bound text has changed in editable shape {operation["shape_id"]}')
+        notes_part = package.related(part, 'notesSlide')
+        if notes_part is None:
+            raise ValueError(f'{row["id"]}: bound slide is missing its spoken notes')
+        actual = text_paragraphs(note_shape(package.read(notes_part)))
+        if actual != row['expected_note_paragraphs']:
+            raise ValueError(f'{row["id"]}: bound spoken paragraphs have changed in the notes body')
+        for figure in row['figures']:
+            if not set(figure['evidence']).intersection(row['region_facts']):
+                continue
+            pictures = [pic for pic in tree.findall('p:pic', NS)
+                        if (info := pic.find('p:nvPicPr/p:cNvPr', NS)) is not None
+                        and info.get('id') == str(figure['shape_id']) and info.get('name') == figure['id']
+                        and info.get('hidden') not in ('1', 'true')]
+            if len(pictures) != 1:
+                raise ValueError(f'{row["id"]}: missing named source-picture object {figure["id"]}')
+            blip = pictures[0].find('p:blipFill/a:blip', NS)
+            rel = package.relations(part).get(blip.get(tag('r:embed'))) if blip is not None else None
+            raw = package.parts.get(target(part, rel.get('Target'))) if rel is not None else None
+            if raw is None or sha(raw) != figure['sha256']:
+                raise ValueError(f'{row["id"]}: attached source picture has changed for {figure["id"]}')
 
 
 def open_slide(package, plan, seen, newid):
@@ -427,8 +582,21 @@ def build(spec_path, output, report):
     package = Package(base)
     original_shared = {name: sha(data) for name, data in package.parts.items()
                        if re.match(r'ppt/(slideMasters|slideLayouts|theme)/', name)}
-    index = source_index(spec, directory)
     plans = spec['slides']
+    index = source_index(spec, directory)
+    bound = {}
+    if 'evidence_contract' in spec:
+        from paper_evidence import compile_contract
+        contract = (directory / spec['evidence_contract']).resolve()
+        if contract in {base, spec_path.resolve(), output.resolve(), report.resolve()}:
+            raise ValueError('use a separate evidence contract file')
+        facts = compile_contract(contract, directory)
+        if index.keys() & facts.keys():
+            raise ValueError('region fact keys must be distinct from legacy evidence keys')
+        index.update(facts)
+        bound = {plan['id']: assemble_slide(plan, facts, directory) for plan in plans}
+        if set(facts) != {key for keys in bound.values() for key in keys}:
+            raise ValueError('each resolved region fact needs a bound slide')
     if not 1 <= len(plans) == spec['slide_count'] or len({slide['id'] for slide in plans}) != len(plans):
         raise ValueError('plan must meet the requested slide count and use distinct slide IDs')
     if not spec['audience'].strip() or not all(type(slide['seconds']) is int and slide['seconds'] > 0 for slide in plans):
@@ -456,12 +624,16 @@ def build(spec_path, output, report):
                 raise ValueError(f'{plan["id"]}: selected the same text slot twice')
             changed.add(ident)
             set_text(shape, operation['paragraphs'])
-            operations.append({'shape_id': ident, 'evidence': references(operation, index, refs)})
+            applied = {'shape_id': ident, 'evidence': references(operation, index, refs)}
+            if bound.get(plan['id']) and 'bound_facts' in operation:
+                applied.update(bound_facts=operation['bound_facts'], expected_paragraphs=operation['paragraphs'])
+            operations.append(applied)
         figures = []
         for asset in plan.get('figures', []):
             references(asset, index)
             figures.append(add_png(package, part, doc, asset, directory))
         note_ids = list(dict.fromkeys([*refs, *(ref for obj in [*operations, *figures] for ref in obj['evidence'])]))
+        qualifiers = verify_slide_qualifiers(plan['id'], doc, note_ids, index)
         notes = [*plan['notes'].splitlines(), '', 'Evidence',
                  *(f'{k}  {index[k]["source"]}  {index[k]["locator"]}' for k in note_ids)]
         note = write_notes(package, part, notes)
@@ -469,7 +641,10 @@ def build(spec_path, output, report):
         slide_data.append({'position': order, 'id': plan['id'], 'claim': plan['claim'], 'seconds': plan['seconds'],
                            'layout': layout, 'source_slide': plan.get('source_slide'), 'slide_part': part,
                            'notes_part': note, 'evidence': note_ids, 'revised_shapes': operations, 'figures': figures,
+                           'qualifiers_verified_in_slide_text': qualifiers,
                            'slide_id': oldid, 'relationship_id': rid})
+        if bound.get(plan['id']):
+            slide_data[-1].update(region_facts=bound[plan['id']], expected_note_paragraphs=notes)
     for child in list(package.slide_list):
         if child.tag == tag('p:sldId'):
             package.slide_list.remove(child)
@@ -485,8 +660,10 @@ def build(spec_path, output, report):
         reopened = Package(draft)
         if len(reopened.slides) != len(slide_data) or any(reopened.related(slide[2], 'notesSlide') is None for slide in reopened.slides):
             raise ValueError('output package failed slide count or speaker notes verification')
+        if bound:
+            verify_bound_parts(reopened, slide_data)
         draft.replace(output)
-    summary = {'version': '1.0.0', 'template': str(base), 'template_sha256': sha(base.read_bytes()),
+    summary = {'version': '1.2.0', 'template': str(base), 'template_sha256': sha(base.read_bytes()),
                'source_evidence': index, 'audience': spec['audience'], 'planned_seconds': seconds, 'slides': slide_data,
                'expected_slide_count': spec['slide_count'], 'shared_template_parts_unchanged': len(original_shared),
                'pptx_sha256': sha(output.read_bytes()), 'render_status': 'not_checked_by_this_helper'}
@@ -504,6 +681,9 @@ def main():
     compile_deck.add_argument('plan', type=Path)
     compile_deck.add_argument('--pptx', required=True, type=Path)
     compile_deck.add_argument('--audit', required=True, type=Path)
+    verify = actions.add_parser('verify')
+    verify.add_argument('pptx', type=Path)
+    verify.add_argument('--audit', required=True, type=Path)
     args = parser.parse_args()
     try:
         if args.action == 'inspect':
@@ -513,8 +693,14 @@ def main():
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
             print(json.dumps({'slides': len(data['slides']), 'layouts': len(data['layouts'])}))
-        else:
+        elif args.action == 'build':
             print(json.dumps(build(args.plan, args.pptx, args.audit), ensure_ascii=True))
+        else:
+            data = json.loads(args.audit.read_text(encoding='utf-8'))
+            if not any('region_facts' in row for row in data['slides']):
+                raise ValueError('audit has no region-bound slides')
+            verify_bound_parts(Package(args.pptx), data['slides'])
+            print(json.dumps({'region_bound_slides_verified': sum('region_facts' in row for row in data['slides'])}))
     except (OSError, BadZipFile, E.XMLSyntaxError, TypeError, ValueError, KeyError) as error:
         parser.exit(2, f'deck: {error}\n')
 
