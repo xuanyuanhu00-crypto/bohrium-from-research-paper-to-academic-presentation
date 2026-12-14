@@ -328,9 +328,12 @@ def write_notes(package, slide_part, paragraphs):
     return note_part
 
 
-def add_png(package, slide_part, doc, asset, directory):
-    path = (directory / asset['source']).resolve()
-    raw = path.read_bytes()
+def add_png(package, slide_part, doc, asset, directory, capture=None):
+    if capture is None:
+        path = (directory / asset['source']).resolve()
+        raw = path.read_bytes()
+    else:
+        path, raw = capture
     if len(raw) < 33 or raw[:8] != b'\x89PNG\r\n\x1a\n' or raw[12:16] != b'IHDR':
         raise ValueError(f'{asset["id"]}: expected a source PNG')
     pw, ph = struct.unpack_from('>II', raw, 16)
@@ -362,8 +365,11 @@ def add_png(package, slide_part, doc, asset, directory):
     sub(transform, 'a:off', x=x, y=y)
     sub(transform, 'a:ext', cx=aw, cy=ah)
     sub(sub(part, 'a:prstGeom', prst='rect'), 'a:avLst')
-    return {'id': asset['id'], 'source': str(path), 'sha256': sha(raw), 'shape_id': ident,
-            'evidence': asset['evidence'], 'bounds_in': [round(v / EMU, 5) for v in (x, y, aw, ah)]}
+    entry = {'id': asset['id'], 'source': str(path), 'sha256': sha(raw), 'shape_id': ident,
+             'evidence': asset['evidence'], 'bounds_in': [round(v / EMU, 5) for v in (x, y, aw, ah)]}
+    if capture is not None:
+        entry['source_kind'] = 'verified_pdf_capture'
+    return entry
 
 
 def normalized_text(value):
@@ -466,7 +472,7 @@ def render_paragraphs(items, facts, channel, slide_id):
     return result, used
 
 
-def assemble_slide(plan, facts, directory):
+def assemble_slide(plan, facts, directory, rendered):
     slide_id = plan['id']
     figure_list = plan.get('figures', [])
     figures = {item['id']: item for item in figure_list}
@@ -489,17 +495,25 @@ def assemble_slide(plan, facts, directory):
     selected = referenced & facts.keys()
     if selected != text_facts or selected != spoken_facts:
         raise ValueError(f'{slide_id}: cite each region fact in both editable text and spoken notes using a fact reference')
-    for key in selected:
+    captured_assets = {}
+    for key in sorted(selected):
         fact = facts[key]
         asset = figures.get(fact['figure'])
         if asset is None or key not in asset['evidence']:
             raise ValueError(f'{slide_id}: fact {key!r} requires its named source picture')
-        if sha((directory / asset['source']).read_bytes()) != fact['figure_sha256']:
+        asset_id = asset['id']
+        if key in rendered:
+            if 'source' in asset:
+                raise ValueError(f'{slide_id}: omit a separate picture source for PDF-captured figure {asset_id!r}')
+            if asset_id in captured_assets and captured_assets[asset_id] != rendered[key]:
+                raise ValueError(f'{slide_id}: facts attached to figure {asset_id!r} need the same PDF crop')
+            captured_assets[asset_id] = rendered[key]
+        elif 'source' not in asset or sha((directory / asset['source']).read_bytes()) != fact['figure_sha256']:
             raise ValueError(f'{slide_id}: source picture for fact {key!r} has changed')
     if any('\n' in line or '\r' in line for line in notes):
         raise ValueError(f'{slide_id}: use one line per note paragraph')
     plan['notes'] = '\n'.join(notes)
-    return sorted(selected)
+    return sorted(selected), captured_assets
 
 
 def text_paragraphs(shape):
@@ -584,17 +598,20 @@ def build(spec_path, output, report):
                        if re.match(r'ppt/(slideMasters|slideLayouts|theme)/', name)}
     plans = spec['slides']
     index = source_index(spec, directory)
-    bound = {}
+    bound, captured_assets = {}, {}
     if 'evidence_contract' in spec:
         from paper_evidence import compile_contract
         contract = (directory / spec['evidence_contract']).resolve()
         if contract in {base, spec_path.resolve(), output.resolve(), report.resolve()}:
             raise ValueError('use a separate evidence contract file')
-        facts = compile_contract(contract, directory)
+        rendered = {}
+        output.parent.mkdir(parents=True, exist_ok=True)
+        facts = compile_contract(contract, directory, rendered, output.parent)
         if index.keys() & facts.keys():
             raise ValueError('region fact keys must be distinct from legacy evidence keys')
         index.update(facts)
-        bound = {plan['id']: assemble_slide(plan, facts, directory) for plan in plans}
+        for plan in plans:
+            bound[plan['id']], captured_assets[plan['id']] = assemble_slide(plan, facts, directory, rendered)
         if set(facts) != {key for keys in bound.values() for key in keys}:
             raise ValueError('each resolved region fact needs a bound slide')
     if not 1 <= len(plans) == spec['slide_count'] or len({slide['id'] for slide in plans}) != len(plans):
@@ -631,7 +648,8 @@ def build(spec_path, output, report):
         figures = []
         for asset in plan.get('figures', []):
             references(asset, index)
-            figures.append(add_png(package, part, doc, asset, directory))
+            capture = captured_assets.get(plan['id'], {}).get(asset['id'])
+            figures.append(add_png(package, part, doc, asset, directory, capture))
         note_ids = list(dict.fromkeys([*refs, *(ref for obj in [*operations, *figures] for ref in obj['evidence'])]))
         qualifiers = verify_slide_qualifiers(plan['id'], doc, note_ids, index)
         notes = [*plan['notes'].splitlines(), '', 'Evidence',

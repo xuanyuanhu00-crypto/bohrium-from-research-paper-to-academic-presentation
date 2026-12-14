@@ -7,6 +7,9 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
 
 
 def compact(text):
@@ -70,12 +73,44 @@ def unique(items, label):
     return items[0]
 
 
-def compile_fact(key, item, page, digest):
-    box = item['bbox']
+def checked_bbox(box, label):
     if (not isinstance(box, list) or len(box) != 4
             or not all(type(n) in (int, float) and math.isfinite(n) and 0 <= n <= 1 for n in box)
             or box[0] >= box[2] or box[1] >= box[3]):
-        raise ValueError(f'{key}: bbox must be finite [left, top, right, bottom] fractions in the PDF crop box')
+        raise ValueError(f'{label} must be finite [left, top, right, bottom] fractions in the PDF crop box')
+    return box
+
+
+def render_capture(reader, number, page, box, work_directory):
+    from pypdf import PdfWriter
+    from pypdf.generic import RectangleObject
+
+    converter = shutil.which('pdftoppm')
+    if converter is None:
+        raise ValueError('PDF-sourced figures need Poppler pdftoppm')
+    left, bottom, width, height = page['crop_box_points']
+    x0, y0, x1, y1 = box
+    points = [left + x0 * width, bottom + (1 - y1) * height,
+              left + x1 * width, bottom + (1 - y0) * height]
+    with TemporaryDirectory(dir=work_directory) as workspace:
+        temporary = Path(workspace)
+        cropped, stem = temporary / 'panel.pdf', temporary / 'panel'
+        writer = PdfWriter()
+        target = writer.add_page(reader.pages[number - 1])
+        target.cropbox = RectangleObject(points)
+        writer.write(cropped)
+        try:
+            result = subprocess.run([converter, '-png', '-singlefile', '-cropbox', '-r', '180',
+                                     str(cropped), str(stem)], capture_output=True, timeout=60)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError('panel rendering exceeded one minute') from error
+        if result.returncode:
+            raise ValueError('cannot render PDF source panel: ' + result.stderr.decode('utf-8', errors='replace').strip())
+        return stem.with_suffix('.png').read_bytes()
+
+
+def compile_fact(key, item, page, digest):
+    box = checked_bbox(item['bbox'], f'{key}: bbox')
     spans = [span for span in page['spans'] if within(box, span)]
     heading = compact(item['anchor'])
     expected = compact(item['expected'])
@@ -110,22 +145,32 @@ def compile_fact(key, item, page, digest):
     if 'spoken' in item:
         spoken = item['spoken'].replace('{value}', value)
     figure = item['figure']
-    figure_digest = item['figure_sha256']
-    if not isinstance(figure, str) or not figure or not re.fullmatch(r'[a-f0-9]{64}', figure_digest):
-        raise ValueError(f'{key}: provide the named source picture and its SHA-256')
-    return {'source': item['source'], 'sha256': digest,
+    if not isinstance(figure, str) or not figure:
+        raise ValueError(f'{key}: provide the named source picture')
+    if ('figure_sha256' in item) == ('capture_bbox' in item):
+        raise ValueError(f'{key}: use either a source PNG digest or capture_bbox in the locked PDF')
+    fact = {'source': item['source'], 'sha256': digest,
             'locator': f'Physical p. {page["physical_page"]}, {heading}, normalized crop region {box}',
             'statement': selected['text'],
             'region': {'bbox': box, 'physical_page': page['physical_page'],
                        'crop_box_points': page['crop_box_points'], 'anchor': anchor, 'field': selected},
-            'value': value, 'screen': screen, 'spoken': spoken, 'figure': figure, 'figure_sha256': figure_digest}
+            'value': value, 'screen': screen, 'spoken': spoken, 'figure': figure}
+    if 'figure_sha256' in item:
+        figure_digest = item['figure_sha256']
+        if not isinstance(figure_digest, str) or not re.fullmatch(r'[a-f0-9]{64}', figure_digest):
+            raise ValueError(f'{key}: provide a valid SHA-256 for the supplied source PNG')
+        return {**fact, 'figure_sha256': figure_digest}
+    capture = checked_bbox(item['capture_bbox'], f'{key}: capture_bbox')
+    if not within(capture, anchor) or not within(capture, selected):
+        raise ValueError(f'{key}: capture must contain the verified panel heading and fact')
+    return {**fact, 'capture': {'bbox': capture, 'physical_page': page['physical_page'], 'dpi': 180}}
 
 
-def compile_contract(path, asset_directory):
+def compile_contract(path, asset_directory, rendered=None, work_directory=None):
     spec = json.loads(path.read_text(encoding='utf-8-sig'))
     if spec['version'] != 1 or not isinstance(spec['facts'], dict) or not spec['facts']:
         raise ValueError('provide a version 1 contract with one or more facts')
-    facts, documents, pages = {}, {}, {}
+    facts, documents, pages, captures = {}, {}, {}, {}
     for key, item in spec['facts'].items():
         source = (asset_directory / item['source']).resolve()
         expected = item['source_sha256']
@@ -141,7 +186,19 @@ def compile_contract(path, asset_directory):
             raise ValueError(f'{key}: physical_page must be a one-based integer')
         if (source, number) not in pages:
             pages[source, number] = read_page(reader, number)
-        facts[key] = compile_fact(key, item, pages[source, number], digest)
+        page = pages[source, number]
+        fact = compile_fact(key, item, page, digest)
+        if 'capture' in fact:
+            if rendered is None:
+                raise ValueError('direct source capture needs a deck build')
+            box = fact['capture']['bbox']
+            selection = (source, number, tuple(box))
+            if selection not in captures:
+                captures[selection] = render_capture(reader, number, page, box, work_directory)
+            data = captures[selection]
+            fact['figure_sha256'] = sha256(data).hexdigest()
+            rendered[key] = (source, data)
+        facts[key] = fact
     return facts
 
 
