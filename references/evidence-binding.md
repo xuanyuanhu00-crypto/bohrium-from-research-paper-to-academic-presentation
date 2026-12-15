@@ -59,4 +59,14 @@ Set `"evidence_contract": "evidence.json"` in the plan. Keep any ordinary source
 
 Keep the verified input region and resulting source ledger in the requested evidence deliverable. Generate with `python scripts/deck.py build talk.json --pptx talk.pptx --audit slides.json`. After final editing, run `python scripts/deck.py verify talk.pptx --audit slides.json`. This reopens the actual editable paragraphs, notes body and picture objects and checks them against the captured build. Verify after a round-trip edit using the latest trusted ledger. Render the PPTX, since the ledger records object contents and cannot measure graphical overlap or clipping.
 
+## Optional figure extraction from the original PDF
+
+Use the reviewed source PNG when one is available. If the relevant figure is only in the source PDF, locate the complete plot, axes, legends, and insets on the physical page, then use Python with pypdf and Poppler's `pdftoppm` to extract the verified figure area:
+
+```bash
+python /skills/weekly-skill/scripts/paper_evidence.py study.pdf --page 4 --figure-box 0.32 0.59 0.81 0.88 --png /app/work/fig1.png
+```
+
+The values are illustrative fractions of the source page crop box from its top left. Use the actual observed figure bounds. Check the saved PNG at presentation size, set it as the figure `source`, and use the returned `figure_sha256` in the evidence contract above. Set the contract's separate `bbox` around the native text supporting the claim, which may be outside the displayed figure. Preserve the paper reference in an editable citation and keep any qualifier the audience needs to see. When the renderer is unavailable, use an independently reviewed source image.
+
 Use the regular `inspect` and `build` commands for plans without a region contract. For a PDF that lacks a usable native span, inspect the rendered crop manually and record the resulting locator and checked value. Keep manual checks explicit when creating native charts or tables or handling meanings conveyed only by visual marks. Keep the phrase containing a bound result in its source contract and review the full result for narrative context.
