@@ -7,6 +7,9 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
 
 
 def compact(text):
@@ -70,6 +73,16 @@ def unique(items, label):
     return items[0]
 
 
+NUMBER = re.compile(r'[+\-−]?(?:\d+(?:[.,]\d+)*|[.,]\d+)(?:[eE][+\-−]?\d+)?')
+
+
+def whole_numeric_tokens(text, match):
+    """Reject excerpts that start or end inside a signed number or exponent."""
+    left, right = match.span()
+    return not any(token.start() < left < token.end() or token.start() < right < token.end()
+                   for token in NUMBER.finditer(text))
+
+
 def compile_fact(key, item, page, digest):
     box = item['bbox']
     if (not isinstance(box, list) or len(box) != 4
@@ -94,7 +107,8 @@ def compile_fact(key, item, page, digest):
     else:
         exact_text = compact(item['exact_text'])
         selected = unique([span for span in spans if span['text'] == exact_text], f'{key}: text span {exact_text!r}')
-        matches = list(re.finditer(r'(?<!\w)' + re.escape(expected) + r'(?!\w)', selected['text']))
+        matches = [match for match in re.finditer(r'(?<!\w)' + re.escape(expected) + r'(?!\w)', selected['text'])
+                   if whole_numeric_tokens(selected['text'], match)]
         if len(matches) != 1:
             raise ValueError(f'{key}: reviewed value must appear once in the selected native span')
         value = matches[0].group()
@@ -145,15 +159,65 @@ def compile_contract(path, asset_directory):
     return facts
 
 
+def render_figure(reader, number, box, output):
+    from pypdf import PdfWriter
+    from pypdf.generic import RectangleObject
+
+    if not 1 <= number <= len(reader.pages):
+        raise ValueError('physical page outside source PDF')
+    if not all(math.isfinite(value) and 0 <= value <= 1 for value in box):
+        raise ValueError('figure box coordinates must be within 0–1')
+    x0, y0, x1, y1 = box
+    if x0 >= x1 or y0 >= y1:
+        raise ValueError('figure box must have positive width and height')
+    original = reader.pages[number - 1]
+    if original.rotation % 360:
+        raise ValueError('choose a manually reviewed image for a rotated source page')
+    crop = original.cropbox
+    left, bottom, width, height = map(float, (crop.left, crop.bottom, crop.width, crop.height))
+    bounds = [left + x0 * width, bottom + (1 - y1) * height,
+              left + x1 * width, bottom + (1 - y0) * height]
+    converter = shutil.which('pdftoppm')
+    if converter is None:
+        raise ValueError('optional PDF figure extraction requires Poppler pdftoppm')
+    writer = PdfWriter()
+    writer.add_page(original).cropbox = RectangleObject(bounds)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output.parent) as staging:
+        directory = Path(staging)
+        region_pdf, image = directory / 'region.pdf', directory / 'figure.png'
+        writer.write(region_pdf)
+        result = subprocess.run([converter, '-png', '-singlefile', '-cropbox', '-r', '180',
+                                 str(region_pdf), str(image.with_suffix(''))],
+                                capture_output=True, timeout=60)
+        if result.returncode or not image.is_file():
+            detail = result.stderr.decode('utf-8', errors='replace').strip()
+            raise ValueError(f'PDF figure extraction failed: {detail}')
+        image.replace(output)
+    return sha256(output.read_bytes()).hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('pdf', type=Path)
     parser.add_argument('--page', required=True, type=int)
+    parser.add_argument('--figure-box', nargs=4, type=float, metavar=('LEFT', 'TOP', 'RIGHT', 'BOTTOM'))
+    parser.add_argument('--png', type=Path, help='Save a separately reviewed figure region from the source page')
     args = parser.parse_args()
+    if bool(args.figure_box) != bool(args.png):
+        parser.error('--figure-box and --png must be used together')
+    if args.png and (args.png.suffix.lower() != '.png' or args.png.resolve() == args.pdf.resolve()):
+        parser.error('--png must be a distinct PNG path')
     try:
         reader, digest = read_pdf(args.pdf)
-        print(json.dumps({'pdf_sha256': digest, **read_page(reader, args.page)}, indent=2))
-    except (OSError, ValueError) as error:
+        if args.png:
+            figure_sha = render_figure(reader, args.page, args.figure_box, args.png)
+            report = {'pdf_sha256': digest, 'physical_page': args.page, 'figure_bbox': args.figure_box,
+                      'figure_png': str(args.png), 'figure_sha256': figure_sha}
+        else:
+            report = {'pdf_sha256': digest, **read_page(reader, args.page)}
+        print(json.dumps(report, indent=2))
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         parser.exit(2, f'paper_evidence: {error}\n')
 
 
