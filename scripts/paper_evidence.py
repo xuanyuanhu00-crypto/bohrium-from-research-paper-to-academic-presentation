@@ -70,6 +70,16 @@ def unique(items, label):
     return items[0]
 
 
+NUMBER = re.compile(r'[+\-−]?(?:\d+(?:[.,]\d+)*|[.,]\d+)(?:[eE][+\-−]?\d+)?')
+
+
+def whole_numeric_tokens(text, match):
+    """Reject excerpts that start or end inside a signed number or exponent."""
+    left, right = match.span()
+    return not any(token.start() < left < token.end() or token.start() < right < token.end()
+                   for token in NUMBER.finditer(text))
+
+
 def compile_fact(key, item, page, digest):
     box = item['bbox']
     if (not isinstance(box, list) or len(box) != 4
@@ -94,7 +104,8 @@ def compile_fact(key, item, page, digest):
     else:
         exact_text = compact(item['exact_text'])
         selected = unique([span for span in spans if span['text'] == exact_text], f'{key}: text span {exact_text!r}')
-        matches = list(re.finditer(r'(?<!\w)' + re.escape(expected) + r'(?!\w)', selected['text']))
+        matches = [match for match in re.finditer(r'(?<!\w)' + re.escape(expected) + r'(?!\w)', selected['text'])
+                   if whole_numeric_tokens(selected['text'], match)]
         if len(matches) != 1:
             raise ValueError(f'{key}: reviewed value must appear once in the selected native span')
         value = matches[0].group()

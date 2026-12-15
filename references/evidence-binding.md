@@ -7,6 +7,8 @@ Use this path when one result can easily be confused with a nearby result and th
 3. Add the cue and measured value to the contract. Use `field` for a native span such as `Error bars: SD`, or use `exact_text` for one native span containing the expected value exactly once. `figure_sha256` is the digest of the reviewed source PNG. The builder refuses invalid pages, multiple matches, mismatched values or changed files.
 4. Reference the fact in the text operation and the actual speaker notes. Write a screen version that fits its existing placeholder and natural oral wording. Any `screen` or `spoken` phrasing contains a single `{value}` token. Review adjacent text and notes for qualifiers copied from a different panel.
 
+For numeric evidence in an exact span, copy the full signed token, including the decimal part and any exponent. For example, a change of −0.60 mV cannot substantiate an increase of 0.60 mV. Check the subtraction order, comparison sign and unit against the page before choosing the screen and spoken wording. Review ranges and split text spans manually when the token boundaries are unclear.
+
 Example `evidence.json` with illustrative digests and bounds
 
 ```json
